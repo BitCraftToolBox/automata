@@ -46,22 +46,118 @@ async Task Main()
         File.WriteAllText(Path.Combine(dataDir, "global_schema.json"), globalSchema.ToString(Formatting.Indented));
     }
 
-    var tables = await GetStaticTableNames(host, region, dataDir);
+    var (tables, views) = await GetStaticTableNames(host, region, dataDir);
 
     var staticDir = Path.Combine(dataDir, "static");
     Directory.CreateDirectory(staticDir);
 
-    DbConnection? conn = null;
-    var cancellationTokenSource = new CancellationTokenSource();
-    conn = ConnectToDatabase(cancellationTokenSource, host, region, token, tables, staticDir);
-    var thread = new Thread(() => ProcessThread(conn, cancellationTokenSource.Token));
-    thread.Start();
-    thread.Join();
+    var applied = RunSubscription(host, region, token, tables.Keys.ToArray(), ctx =>
+    {
+        foreach (var (table, sortKey) in tables)
+        {
+            WriteTable(staticDir, table, ReadTable(ctx, table), sortKey);
+        }
+    });
+    if (!applied)
+    {
+        throw new Exception($"Failed to read static tables from {region}.");
+    }
+
+    // Views hold per-region data, so they're aggregated (as a set) over all the scanned regions
+    // instead of being read from the configured one.
+    if (views.Length > 0)
+    {
+        var unique = views.ToDictionary(v => v, _ => new Dictionary<string, JToken>());
+        foreach (var regionModule in RegionModules(region))
+        {
+            var counts = new List<string>();
+            var ok = RunSubscription(host, regionModule, token, views, ctx =>
+            {
+                foreach (var view in views)
+                {
+                    var rows = ReadTable(ctx, view);
+                    counts.Add($"{view}={rows.Count}");
+                    foreach (var row in rows)
+                    {
+                        // dedupe on canonical JSON
+                        unique[view][row.ToString(Formatting.None)] = row;
+                    }
+                }
+            });
+            Console.WriteLine(ok
+                ? $"{regionModule}: {string.Join(", ", counts)}"
+                : $"Skipping {regionModule} for views.");
+        }
+
+        foreach (var view in views)
+        {
+            // no primary key on views; sort on the serialized row for a stable order
+            var sorted = unique[view].OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => kv.Value);
+            WriteTable(staticDir, view, new JArray(sorted), "");
+        }
+    }
 
     var gho = Environment.GetEnvironmentVariable("GITHUB_OUTPUT");
     if (!string.IsNullOrEmpty(gho)) {
         File.AppendAllText(gho, "updated_data=true");
     }
+}
+
+// Module names of the regions to scan for views, derived from the configured module (e.g. idc-2 -> idc-7, ...).
+IEnumerable<string> RegionModules(string module)
+{
+    var m = Regex.Match(module, @"^(.*?)(\d+)$");
+    if (!m.Success)
+    {
+        return [module];
+    }
+
+    var regions = (Environment.GetEnvironmentVariable("BITCRAFT_SCAN_REGIONS") is { Length: > 0 } env ? env : "7,8,9,12,13,14,17,18,19")
+        .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    return regions.Select(r => m.Groups[1].Value + r);
+}
+
+// Connects to a module, subscribes to the given tables and calls onApplied once the data is there.
+// Returns false if the connection or subscription failed (or onApplied wasn't reached).
+bool RunSubscription(string host, string module, string? bearerToken, string[] tables, Action<SubscriptionEventContext> onApplied)
+{
+    var cts = new CancellationTokenSource();
+    var applied = false;
+    var conn = DbConnection.Builder()
+        .WithUri("https://" + host)
+        .WithDatabaseName(module)
+        .WithToken(bearerToken)
+        .OnConnect((c, _, _) =>
+        {
+            c.SubscriptionBuilder()
+                .OnApplied(ctx =>
+                {
+                    onApplied(ctx);
+                    applied = true;
+                    ctx.Disconnect();
+                })
+                .OnError((_, e) =>
+                {
+                    Console.WriteLine($"Subscription error for {module}: {e}");
+                    cts.Cancel();
+                })
+                .Subscribe(tables.Select(t => $"SELECT * FROM {t};").ToArray());
+        })
+        .OnConnectError(e =>
+        {
+            OnConnectError(e);
+            cts.Cancel();
+        })
+        .OnDisconnect((_, err) =>
+        {
+            OnDisconnected(err);
+            cts.Cancel();
+        })
+        .Build();
+    var thread = new Thread(() => ProcessThread(conn, cts.Token));
+    thread.Start();
+    thread.Join();
+    return applied;
 }
 
 void ProcessThread(DbConnection conn, CancellationToken ct)
@@ -106,7 +202,7 @@ async Task<JObject> DownloadSchema(string host, string module)
     return schema;
 }
 
-async Task<Dictionary<string, string>> GetStaticTableNames(string host, string module, string dataDir)
+async Task<(Dictionary<string, string> tables, string[] views)> GetStaticTableNames(string host, string module, string dataDir)
 {
     var schema = await DownloadSchema(host, module);
     var tableArray = schema["tables"]!;
@@ -149,10 +245,12 @@ async Task<Dictionary<string, string>> GetStaticTableNames(string host, string m
         .ToList();
 
     // Views are exported under `misc_exports` rather than `tables`, but subscribe like tables.
+    // They're returned separately because they hold per-region data and get aggregated over all regions.
     var extraViews = new[] { "compendium_resource_biomes" };
+    var views = new List<string>();
     if (schema.TryGetValue("misc_exports", out var miscToken) && miscToken is JArray miscExports)
     {
-        tables.AddRange(miscExports
+        views.AddRange(miscExports
             .Select(e => e["View"] as JObject)
             .Where(v => v != null && (bool?) v["is_public"] == true)
             .Select(v => (string) v!["name"]!)
@@ -170,8 +268,7 @@ async Task<Dictionary<string, string>> GetStaticTableNames(string host, string m
         tableMap[table] = (primaryKey, productTypeRef);
     }
 
-    // GetPrimaryKey returns "" for views (not in tableMap), which skips sorting.
-    return tables.ToDictionary(name => name, GetPrimaryKey);
+    return (tables.ToDictionary(name => name, GetPrimaryKey), views.ToArray());
 
     string GetPrimaryKey(string tableName)
     {
@@ -214,34 +311,6 @@ async Task<Dictionary<string, string>> GetStaticTableNames(string host, string m
     }
 }
 
-DbConnection ConnectToDatabase(CancellationTokenSource token, string host, string region, string? bearerToken, Dictionary<string, string> tables, string dataDir)
-{
-    var conn = DbConnection.Builder()
-        .WithUri("https://" + host)
-        .WithDatabaseName(region)
-        .WithToken(bearerToken)
-        .OnConnect((c, _, _) => OnConnected(c, tables, dataDir))
-        .OnConnectError(OnConnectError)
-        .OnDisconnect((_, err) =>
-        {
-            OnDisconnected(err);
-            token.Cancel();
-        })
-        .Build();
-    return conn;
-}
-
-void OnConnected(DbConnection conn, Dictionary<string, string> tables, string dataDir)
-{
-    var queries = tables
-        .Select(table => $"SELECT * FROM {table.Key};")
-        .ToArray();
-
-    conn.SubscriptionBuilder()
-        .OnApplied(ctx => OnSubscriptionApplied(ctx, tables, dataDir))
-        .Subscribe(queries);
-}
-
 MethodInfo ReflectTables(RemoteTables remoteTables)
 {
     var methodInfo = remoteTables.GetType().BaseType?.GetMethod("GetTable",
@@ -268,40 +337,34 @@ MethodInfo ReflectIterator(object handle)
     return methodInfo;
 }
 
-void OnSubscriptionApplied(SubscriptionEventContext ctx, Dictionary<string, string> tables, string dataDir)
+JArray ReadTable(SubscriptionEventContext ctx, string table)
 {
     var converters = new StringEnumConverter();
+    var tblHandle = ReflectTables(ctx.Db).Invoke(ctx.Db, [table])!;
+    var tblIter = ReflectIterator(tblHandle).Invoke(tblHandle, [])!;
+    return JArray.FromObject(tblIter, JsonSerializer.CreateDefault(new JsonSerializerSettings { Converters = [converters] }));
+}
 
-    var getTableMethod = ReflectTables(ctx.Db);
-    foreach (var (table, sortKey) in tables)
+void WriteTable(string dataDir, string table, JArray array, string sortKey)
+{
+    if (array.Count > 0)
     {
-        var tblHandle = getTableMethod.Invoke(ctx.Db, [table])!;
-        var getIterMethod = ReflectIterator(tblHandle);
-        var tblIter = getIterMethod.Invoke(tblHandle, [])!;
-
-        var array = JArray.FromObject(tblIter, JsonSerializer.CreateDefault(new JsonSerializerSettings { Converters = [converters] }));
-
-        if (array.Count > 0)
+        if (!string.IsNullOrEmpty(sortKey))
         {
-            if (!string.IsNullOrEmpty(sortKey))
-            {
-                var sorted = array.OrderBy(item => item[sortKey]?.ToObject<object>());
-                array = new JArray(sorted);
-            }
-
-            if (table.Equals("building_function_type_mapping_desc"))
-            {
-                foreach (var obj in array)
-                {
-                    obj["desc_ids"] = new JArray(obj["desc_ids"]!.OrderBy(id => id.ToObject<int>()));
-                }
-            }
+            var sorted = array.OrderBy(item => item[sortKey]?.ToObject<object>());
+            array = new JArray(sorted);
         }
 
-        File.WriteAllText($"{dataDir}/{table}.json", JsonConvert.SerializeObject(array, Formatting.Indented));
+        if (table.Equals("building_function_type_mapping_desc"))
+        {
+            foreach (var obj in array)
+            {
+                obj["desc_ids"] = new JArray(obj["desc_ids"]!.OrderBy(id => id.ToObject<int>()));
+            }
+        }
     }
 
-    ctx.Disconnect();
+    File.WriteAllText($"{dataDir}/{table}.json", JsonConvert.SerializeObject(array, Formatting.Indented));
 }
 
 void OnConnectError(Exception e)

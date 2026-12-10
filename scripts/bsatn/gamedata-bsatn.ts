@@ -8,11 +8,6 @@ const data_dir = process.env.DATA_DIR || "../../workspace/data/bsatn/static";
 
 !fs.existsSync(data_dir) && fs.mkdirSync(data_dir, {recursive: true});
 
-type KeyPair = {
-    camel: string;
-    snake: string;
-}
-
 interface SchemaResponse {
     tables: [
         {
@@ -46,41 +41,49 @@ function isStaticTable(tbl: { name: string; table_access: Record<'Public' | 'Pri
     return extraTables.includes(name);
 }
 
-const createOnConnect = (subscriptions: string[], mappings: Map<KeyPair, AlgebraicType>) =>
-    (conn: DbConnection) => {
-        conn.subscriptionBuilder().onApplied(() => {
-            for (let [{camel, snake}, st_type] of mappings.entries()) {
-                const table: any = conn.db[camel as keyof typeof conn.db];
-                const bw = new BinaryWriter(1024 * 1024);
-                let array: any[];
-                if (snake === 'building_function_type_mapping_desc') {
-                    array = Array.from(table.iter(), (o: any) => {
-                        o['descIds'] = o['descIds'].sort((a: number, b: number) => a - b);
-                        return o;
-                    });
-                } else {
-                    array = Array.from(table.iter());
-                }
-                // No sort here: native table order is semantically relevant and is stable in
-                // practice (verified across separate runs), so we leave it as delivered.
+type Rows = Map<string, any[]>;
 
-                AlgebraicType.makeSerializer(st_type)(bw, array);
+// Connects to one module, subscribes, and resolves with the rows of every subscribed table (by camelCase accessor).
+function fetchTables(host: string, module: string, subscriptions: string[], accessors: string[]): Promise<Rows> {
+    return new Promise<Rows>((resolve, reject) => {
+        let result: Rows | undefined;
+        DbConnection.builder()
+            .withUri('wss://' + host)
+            .withDatabaseName(module)
+            .withToken(process.env.BITCRAFT_BEARER_TOKEN)
+            .onConnect((conn: DbConnection) => {
+                conn.subscriptionBuilder().onApplied(() => {
+                    result = new Map();
+                    for (const accessor of accessors) {
+                        const table: any = conn.db[accessor as keyof typeof conn.db];
+                        result.set(accessor, Array.from(table.iter()));
+                    }
+                    conn.disconnect();
+                }).onError((ctx: any) => {
+                    reject(ctx.event ?? new Error(`Subscription failed for ${module}`));
+                    conn.disconnect();
+                }).subscribe(subscriptions);
+            })
+            .onConnectError((_, err) => reject(err))
+            .onDisconnect(() => {
+                result ? resolve(result) : reject(new Error(`Disconnected from ${module} before data was received`));
+            })
+            .build();
+    });
+}
 
-                // this is the one place we could probably write async and await on all the files at the end,
-                // but that seems like too much effort for something already quite fast
-                fs.writeFileSync(`${data_dir}/${snake}.bsatn`, bw.getBuffer());
-            }
+// Module names of the regions to scan for views, derived from the configured module (e.g. idc-2 -> idc-7, ...).
+function regionModules(module: string): string[] {
+    const m = module.match(/^(.*?)(\d+)$/);
+    if (!m) {
+        return [module];
+    }
+    const regions = (process.env.BITCRAFT_SCAN_REGIONS || '7,8,9,12,13,14,17,18,19')
+        .split(',').map(r => r.trim()).filter(r => r !== '');
+    return regions.map(r => `${m[1]}${r}`);
+}
 
-            console.log("Wrote bins");
-            const gho = process.env.GITHUB_OUTPUT;
-            if (gho) {
-                fs.appendFileSync(gho, "updated_data=true\n")
-            }
-
-            conn.disconnect();
-        }).subscribe(subscriptions);
-    };
-
+const toHex = (bytes: Uint8Array) => Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
 
 async function main() {
     const host = process.env.BITCRAFT_SPACETIME_HOST;
@@ -90,43 +93,87 @@ async function main() {
     let module = process.env.BITCRAFT_REGION_MODULE || 'bitcraft-2';
     const schema: SchemaResponse = await downloadSchema(host, module);
 
-    const subscriptions: string[] = [];
-    const mappings = new Map<KeyPair, AlgebraicType>();
     const moduleTables = Object.values(REMOTE_MODULE.tables);
-
-    // Views are exported under `misc_exports` rather than `tables`, but subscribe like tables.
-    const extraViews = ['compendium_resource_biomes'];
-    const staticNames = schema.tables.filter(isStaticTable).map(t => t.name);
-    for (const exp of schema.misc_exports ?? []) {
-        if (exp.View?.is_public && extraViews.includes(exp.View.name)) {
-            staticNames.push(exp.View.name);
-        }
-    }
-
-    for (const tableKey of staticNames) {
-        const table = moduleTables.find(t => t.sourceName === tableKey);
+    const lookup = (name: string) => {
+        const table = moduleTables.find(t => t.sourceName === name);
         if (!table) {
-            throw new Error(`Table ${tableKey} not found in generated bindings`);
+            throw new Error(`Table ${name} not found in generated bindings`);
         }
-        const st_arr_type = AlgebraicType.Array(AlgebraicType.Product(table.rowType));
-        mappings.set({camel: table.accessorName, snake: table.sourceName}, st_arr_type);
-        subscriptions.push(`SELECT * FROM ${table.sourceName};`)
+        return table;
+    };
+
+    const staticNames = schema.tables.filter(isStaticTable).map(t => t.name);
+    // Views are exported under `misc_exports` rather than `tables`, but subscribe like tables.
+    // They hold per-region data, so they are aggregated over all regions instead of read from this module.
+    const extraViews = ['compendium_resource_biomes'];
+    const viewNames = (schema.misc_exports ?? [])
+        .filter(e => e.View?.is_public && extraViews.includes(e.View.name))
+        .map(e => e.View!.name);
+
+    const write = (snake: string, rows: any[], rowType: any) => {
+        const bw = new BinaryWriter(1024 * 1024);
+        AlgebraicType.makeSerializer(AlgebraicType.Array(AlgebraicType.Product(rowType)))(bw, rows);
+        // this is the one place we could probably write async and await on all the files at the end,
+        // but that seems like too much effort for something already quite fast
+        fs.writeFileSync(`${data_dir}/${snake}.bsatn`, bw.getBuffer());
+    };
+
+    const tables = staticNames.map(lookup);
+    const staticRows = await fetchTables(host, module,
+        tables.map(t => `SELECT * FROM ${t.sourceName};`), tables.map(t => t.accessorName));
+    for (const table of tables) {
+        let array = staticRows.get(table.accessorName)!;
+        if (table.sourceName === 'building_function_type_mapping_desc') {
+            array = array.map((o: any) => {
+                o['descIds'] = o['descIds'].sort((a: number, b: number) => a - b);
+                return o;
+            });
+        }
+        // No sort here: native table order is semantically relevant and is stable in
+        // practice (verified across separate runs), so we leave it as delivered.
+        write(table.sourceName, array, table.rowType);
     }
 
-    return new Promise<void>((resolve, reject) => {
-        DbConnection.builder()
-            .withUri('wss://' + host)
-            .withDatabaseName(module)
-            .withToken(process.env.BITCRAFT_BEARER_TOKEN)
-            .onConnect(createOnConnect(subscriptions, mappings))
-            .onConnectError((_, err) => {
-                reject(err);
-            })
-            .onDisconnect(() => {
-                resolve();
-            })
-            .build()
-    });
+    if (viewNames.length > 0) {
+        const views = viewNames.map(lookup);
+        const unique = new Map<string, Map<string, any>>(views.map(v => [v.sourceName, new Map()]));
+        for (const regionModule of regionModules(module)) {
+            let rows: Rows;
+            try {
+                rows = await fetchTables(host, regionModule,
+                    views.map(v => `SELECT * FROM ${v.sourceName};`), views.map(v => v.accessorName));
+            } catch (err) {
+                console.warn(`Skipping ${regionModule} for views:`, err);
+                continue;
+            }
+            const counts: string[] = [];
+            for (const view of views) {
+                const viewRows = rows.get(view.accessorName)!;
+                counts.push(`${view.sourceName}=${viewRows.length}`);
+                const serialize = AlgebraicType.makeSerializer(AlgebraicType.Product(view.rowType));
+                for (const row of viewRows) {
+                    // dedupe on the serialized row
+                    const bw = new BinaryWriter(256);
+                    serialize(bw, row);
+                    unique.get(view.sourceName)!.set(toHex(bw.getBuffer()), row);
+                }
+            }
+            console.log(`${regionModule}: ${counts.join(', ')}`);
+        }
+        for (const view of views) {
+            // no primary key on views; sort on the serialized row for a stable order
+            const sorted = [...unique.get(view.sourceName)!.entries()]
+                .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+                .map(([, row]) => row);
+            write(view.sourceName, sorted, view.rowType);
+        }
+    }
+
+    console.log("Wrote bins");
+    const gho = process.env.GITHUB_OUTPUT;
+    if (gho) {
+        fs.appendFileSync(gho, "updated_data=true\n");
+    }
 }
 
 main().then(() => {

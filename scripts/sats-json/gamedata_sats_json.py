@@ -106,6 +106,42 @@ def _static_views(schema):
     ]
 
 
+def _row_key(row):
+    # rows come back as either objects or positional arrays, depending on the table/view
+    return tuple(row.values()) if isinstance(row, dict) else tuple(row)
+
+
+def _region_modules(region_mod):
+    """Names of all region modules, derived from the configured one (e.g. idc-2 -> idc-1, idc-7, ...)."""
+    regions = [int(r) for r in (os.getenv('BITCRAFT_SCAN_REGIONS') or '7,8,9,12,13,14,17,18,19').split(',') if r.strip()]
+    m = re.match(r'^(.*?)(\d+)$', region_mod)
+    if not m:
+        return [region_mod]
+    return [f'{m.group(1)}{i}' for i in regions]
+
+
+def get_aggregated_views(host, region_mod, view_names, auth):
+    """
+    Views hold per-region data (each region module decides what it wants to spawn), so the 'static' version
+    is the set union of the rows across every region. Regions that don't exist or can't be queried are skipped.
+    """
+    result = {name: {} for name in view_names}
+    if not view_names:
+        return {}
+    for module in _region_modules(region_mod):
+        try:
+            data = get_tables(host, module, view_names, auth)
+        except (WebSocketException, ValueError, OSError) as ex:
+            print(f'Skipping {module} for views: {ex}')
+            continue
+        for name in view_names:
+            for row in data.get(name, []):
+                # dedupe on canonical JSON, dicts aren't hashable
+                result[name].setdefault(json.dumps(row, sort_keys=True), row)
+        print(f'{module}: ' + ', '.join(f'{n}={len(data.get(n, []))}' for n in view_names))
+    return {name: list(rows.values()) for name, rows in result.items()}
+
+
 def save_tables(data_dir, tables, schema):
     schema_types = schema['typespace']['types']
     table_map = {o['name']: (o['primary_key'][0], o['product_type_ref']) for o in schema['tables'] if o['name'] in tables}
@@ -119,7 +155,7 @@ def save_tables(data_dir, tables, schema):
             data = sorted(data, key=lambda x: x[pk_name])
         else:
             # views have no primary key; sort on every column for a stable order
-            data = sorted(data, key=lambda x: tuple(x.values()))
+            data = sorted(data, key=_row_key)
 
         if name == 'building_function_type_mapping_desc':
             for row in data:
@@ -146,7 +182,7 @@ def main():
 
     static_tables = [t['name'] for t in schema_glb.get("tables", []) if _is_static_table(t)]
     # views only exist on the region module
-    static_tables += [v for v in _static_views(schema_reg) if v not in static_tables]
+    static_views = [v for v in _static_views(schema_reg) if v not in static_tables]
 
     static_dir = data_dir / 'static'
     static_dir.mkdir(parents=True, exist_ok=True)
@@ -154,6 +190,8 @@ def main():
     # would like to get the static data from the global db, but it has a few empty tables
     # update 2026-02-24: still missing a bunch https://i.imgur.com/fGnZHqk.png
     static_data = get_tables(stdb_host, region_mod, static_tables, auth)
+    # views are per-region, so they're aggregated over all the regions instead
+    static_data.update(get_aggregated_views(stdb_host, region_mod, static_views, auth))
     save_tables(static_dir, static_data, schema_reg)
 
 
