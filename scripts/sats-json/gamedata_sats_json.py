@@ -81,6 +81,8 @@ def get_schema(hostname, global_mod, region_mod):
 
 
 _desc_re = re.compile(r".+_desc(_v\d+)?$")
+_extra_tables = ['claim_tile_cost']
+_extra_views = ['compendium_resource_biomes']
 
 
 def _is_static_table(tbl):
@@ -91,10 +93,17 @@ def _is_static_table(tbl):
         return True
     if name.endswith('_state'):
         return False
-    extra_tables = ['claim_tile_cost']
-    if name in extra_tables:
+    if name in _extra_tables:
         return True
     return False
+
+
+def _static_views(schema):
+    # Views live in `misc_exports` (not `tables`), but are subscribable/queryable like tables.
+    return [
+        v['name'] for e in schema.get('misc_exports', [])
+        if (v := e.get('View')) and v.get('is_public') and v['name'] in _extra_views
+    ]
 
 
 def save_tables(data_dir, tables, schema):
@@ -102,12 +111,15 @@ def save_tables(data_dir, tables, schema):
     table_map = {o['name']: (o['primary_key'][0], o['product_type_ref']) for o in schema['tables'] if o['name'] in tables}
 
     for name, data in tables.items():
-        table_schema = table_map[name]
-        pk_idx = table_schema[0]
-        table_type_ref = table_schema[1]
-        pk_name = schema_types[table_type_ref]["Product"]["elements"][pk_idx]["name"]["some"]
-
-        data = sorted(data, key=lambda x: x[pk_name])
+        if name in table_map:
+            table_schema = table_map[name]
+            pk_idx = table_schema[0]
+            table_type_ref = table_schema[1]
+            pk_name = schema_types[table_type_ref]["Product"]["elements"][pk_idx]["name"]["some"]
+            data = sorted(data, key=lambda x: x[pk_name])
+        else:
+            # views have no primary key; sort on every column for a stable order
+            data = sorted(data, key=lambda x: tuple(x.values()))
 
         if name == 'building_function_type_mapping_desc':
             for row in data:
@@ -133,6 +145,8 @@ def main():
     table_names_to_file(schema_reg, data_dir / 'region_tables.json')
 
     static_tables = [t['name'] for t in schema_glb.get("tables", []) if _is_static_table(t)]
+    # views only exist on the region module
+    static_tables += [v for v in _static_views(schema_reg) if v not in static_tables]
 
     static_dir = data_dir / 'static'
     static_dir.mkdir(parents=True, exist_ok=True)

@@ -146,7 +146,18 @@ async Task<Dictionary<string, string>> GetStaticTableNames(string host, string m
         .Where(name => !string.IsNullOrEmpty(name))
         .Where(name => !name.EndsWith("_state"))
         .Where(name => descRegex.IsMatch(name) || Array.IndexOf(extraTables, name) > -1)
-        .ToArray();
+        .ToList();
+
+    // Views are exported under `misc_exports` rather than `tables`, but subscribe like tables.
+    var extraViews = new[] { "compendium_resource_biomes" };
+    if (schema.TryGetValue("misc_exports", out var miscToken) && miscToken is JArray miscExports)
+    {
+        tables.AddRange(miscExports
+            .Select(e => e["View"] as JObject)
+            .Where(v => v != null && (bool?) v["is_public"] == true)
+            .Select(v => (string) v!["name"]!)
+            .Where(name => Array.IndexOf(extraViews, name) > -1));
+    }
     
     // Build a map of table name to (primary_key_index, product_type_ref)
     var tableMap = new Dictionary<string, (int pkIdx, long typeRef)>();
@@ -159,6 +170,7 @@ async Task<Dictionary<string, string>> GetStaticTableNames(string host, string m
         tableMap[table] = (primaryKey, productTypeRef);
     }
 
+    // GetPrimaryKey returns "" for views (not in tableMap), which skips sorting.
     return tables.ToDictionary(name => name, GetPrimaryKey);
 
     string GetPrimaryKey(string tableName)

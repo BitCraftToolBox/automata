@@ -20,6 +20,7 @@ interface SchemaResponse {
             table_access: Record<'Public' | 'Private', []>;
         }
     ];
+    misc_exports?: { View?: { name: string; is_public: boolean } }[];
 }
 
 async function downloadSchema(host: string, module: string): Promise<SchemaResponse> {
@@ -93,11 +94,16 @@ async function main() {
     const mappings = new Map<KeyPair, AlgebraicType>();
     const moduleTables = Object.values(REMOTE_MODULE.tables);
 
-    for (let schemaTable of schema.tables) {
-        if (!isStaticTable(schemaTable)) {
-            continue;
+    // Views are exported under `misc_exports` rather than `tables`, but subscribe like tables.
+    const extraViews = ['compendium_resource_biomes'];
+    const staticNames = schema.tables.filter(isStaticTable).map(t => t.name);
+    for (const exp of schema.misc_exports ?? []) {
+        if (exp.View?.is_public && extraViews.includes(exp.View.name)) {
+            staticNames.push(exp.View.name);
         }
-        const tableKey = schemaTable.name;
+    }
+
+    for (const tableKey of staticNames) {
         const table = moduleTables.find(t => t.sourceName === tableKey);
         if (!table) {
             throw new Error(`Table ${tableKey} not found in generated bindings`);

@@ -34,6 +34,7 @@ def get_static_tables_from_schema(schema: Dict[str, Any]) -> list[str]:
     """
     desc_re = re.compile(r".+_desc(_v\d+)?$")
     extra_tables = ['claim_tile_cost']
+    extra_views = ['compendium_resource_biomes']
 
     tables = schema.get("tables", [])
     static_tables = []
@@ -56,5 +57,11 @@ def get_static_tables_from_schema(schema: Dict[str, Any]) -> list[str]:
         # Include extra tables
         if name in extra_tables:
             static_tables.append(name)
+
+    # Views are exported under `misc_exports` rather than `tables`, but subscribe like tables.
+    for export in schema.get("misc_exports", []):
+        view = export.get("View")
+        if view and view.get("is_public") and view["name"] in extra_views:
+            static_tables.append(view["name"])
 
     return static_tables
