@@ -23,7 +23,7 @@ jobs:
           path: |
             workspace/bindings/global_schema.json
             workspace/bindings/region_schema.json
-          key: schemas-nodeindex-${{ hashFiles('workspace/bindings/global_schema.json', 'workspace/bindings/region_schema.json') }}
+          key: schemas-cacheless-${{ hashFiles('workspace/bindings/global_schema.json', 'workspace/bindings/region_schema.json') }}
       - uses: actions/checkout@v4
         if: steps.check-cache.outputs.cache-hit != 'true'
         with:
