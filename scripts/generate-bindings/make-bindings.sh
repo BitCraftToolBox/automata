@@ -105,6 +105,13 @@ for version in v1 v2; do
         git apply -v --allow-empty --unsafe-paths --directory "$repo_dir" "$p"
       done
 
+      if [ "$version" = "v2" ] && [ "$lang" = "ts" ]; then
+        # Mark the row/enum type builders pure so bundlers drop the ones an app never imports
+        # (types.ts is one module of ~800 top-level __t.object/__t.enum calls). Consumers also
+        # need "sideEffects": false on the package that serves these files (kit's @bctb/bindings).
+        sed -i -E 's/^(export const [A-Za-z_][A-Za-z0-9_]* = )(__t\.(object|enum)\()/\1\/*#__PURE__*\/ \2/' "${repo_dir}/src/types.ts"
+      fi
+
       if [ "$lang" = "rs" ]; then
         # TODO for some reason this patch is bork. figure it out some other time, for now we do it manually
         mv "${repo_dir}/src/mod.rs" "${repo_dir}/src/lib.rs"

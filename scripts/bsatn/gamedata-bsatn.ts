@@ -1,6 +1,8 @@
 import {DbConnection, REMOTE_MODULE} from './bindings/src'
 import {AlgebraicType, BinaryWriter} from "spacetimedb";
 import * as fs from "node:fs";
+import {createHash} from "node:crypto";
+import * as path from "node:path";
 
 fs.existsSync('../../.env.local') && require('dotenv').config({path: '../../.env.local'});
 
@@ -83,6 +85,48 @@ function regionModules(module: string): string[] {
     return regions.map(r => `${m[1]}${r}`);
 }
 
+interface ManifestTable {
+    name: string;
+    rows: number;
+    sha256: string;
+}
+
+/**
+ * `manifest.json`, written next to `static/`: a version tag (`YYYY-MM-DD`, or `YYYY-MM-DD-N` for the
+ * Nth change on one day), when it was generated, and every table file with its row count and hash.
+ * Consumers read it instead of parsing commit messages, and can compare hashes to detect updates.
+ */
+interface Manifest {
+    tag: string;
+    generatedAt: string;
+    tables: ManifestTable[];
+}
+
+/** Writes the manifest unless the tables are unchanged since the last one, so an idle run commits nothing. */
+function writeManifest(manifestPath: string, tables: ManifestTable[]) {
+    tables.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+    let previous: Manifest | undefined;
+    try {
+        previous = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    } catch {
+        previous = undefined;
+    }
+    if (previous && JSON.stringify(previous.tables) === JSON.stringify(tables)) {
+        console.log(`Manifest unchanged (${previous.tag})`);
+        return;
+    }
+    const now = new Date();
+    const date = now.toISOString().slice(0, 10);
+    let tag = date;
+    const m = previous?.tag.match(/^(\d{4}-\d{2}-\d{2})(?:-(\d+))?$/);
+    if (m && m[1] === date) {
+        tag = `${date}-${Number(m[2] ?? 1) + 1}`;
+    }
+    const manifest: Manifest = {tag, generatedAt: now.toISOString(), tables};
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
+    console.log(`Wrote manifest ${tag}`);
+}
+
 const toHex = (bytes: Uint8Array) => Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
 
 async function main() {
@@ -110,12 +154,15 @@ async function main() {
         .filter(e => e.View?.is_public && extraViews.includes(e.View.name))
         .map(e => e.View!.name);
 
+    const manifestTables: ManifestTable[] = [];
     const write = (snake: string, rows: any[], rowType: any) => {
         const bw = new BinaryWriter(1024 * 1024);
         AlgebraicType.makeSerializer(AlgebraicType.Array(AlgebraicType.Product(rowType)))(bw, rows);
+        const bytes = bw.getBuffer();
         // this is the one place we could probably write async and await on all the files at the end,
         // but that seems like too much effort for something already quite fast
-        fs.writeFileSync(`${data_dir}/${snake}.bsatn`, bw.getBuffer());
+        fs.writeFileSync(`${data_dir}/${snake}.bsatn`, bytes);
+        manifestTables.push({name: snake, rows: rows.length, sha256: createHash('sha256').update(bytes).digest('hex')});
     };
 
     const tables = staticNames.map(lookup);
@@ -170,6 +217,7 @@ async function main() {
     }
 
     console.log("Wrote bins");
+    writeManifest(path.join(data_dir, '..', 'manifest.json'), manifestTables);
     const gho = process.env.GITHUB_OUTPUT;
     if (gho) {
         fs.appendFileSync(gho, "updated_data=true\n");
