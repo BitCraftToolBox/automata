@@ -110,6 +110,9 @@ for version in v1 v2; do
         # (types.ts is one module of ~800 top-level __t.object/__t.enum calls). Consumers also
         # need "sideEffects": false on the package that serves these files (kit's @bctb/bindings).
         sed -i -E 's/^(export const [A-Za-z_][A-Za-z0-9_]* = )(__t\.(object|enum)\()/\1\/*#__PURE__*\/ \2/' "${repo_dir}/src/types.ts"
+        # The v9 schema these bindings were generated from (the format of GameData's schema
+        # branch), for tools that need snake_case names, such as the kit's relgen.
+        jq . "${working_dir}/${module}_schema.json" > "${repo_dir}/schema.json"
       fi
 
       if [ "$lang" = "rs" ]; then
