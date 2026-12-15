@@ -28,6 +28,9 @@ async function downloadSchema(host: string, module: string): Promise<SchemaRespo
     return await response.json();
 }
 
+// KEEP IN SYNC with the canonical definition in kit `packages/static-data/src/tables.ts`
+// (`isStaticSchemaTable`, `STATIC_EXTRA_*`, `DEFAULT_SCAN_REGIONS`, `regionModules`). This script
+// has no kit dependency, so changes there must be copied here and to the Python and C# scripts.
 function isStaticTable(tbl: { name: string; table_access: Record<'Public' | 'Private', []> }): boolean {
     if (tbl.table_access['Private']) {
         return false;

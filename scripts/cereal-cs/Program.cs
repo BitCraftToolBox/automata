@@ -234,6 +234,9 @@ async Task<(Dictionary<string, string> tables, string[] views)> GetStaticTableNa
         throw new Exception("Invalid schema format: tables wasn't a list of dictionaries.");
     }
 
+    // KEEP IN SYNC with the canonical TS definition in kit `packages/static-data/src/tables.ts`
+    // (`isStaticSchemaTable`, `STATIC_EXTRA_*`, `DEFAULT_SCAN_REGIONS`, `regionModules`). Changes there
+    // must be copied here and to the TS and Python scripts.
     var descRegex = new Regex("_desc(_v\\d+)?$");
     var extraTables = new[] { "claim_tile_cost" };
     var tables = schemaTables

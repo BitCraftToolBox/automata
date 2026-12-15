@@ -80,6 +80,9 @@ def get_schema(hostname, global_mod, region_mod):
     return schema_glb, schema_reg
 
 
+# KEEP IN SYNC with the canonical TS definition in kit `packages/static-data/src/tables.ts`
+# (`isStaticSchemaTable`, `STATIC_EXTRA_*`, `DEFAULT_SCAN_REGIONS`, `regionModules`). Changes there
+# must be copied here and to the TS and C# scripts.
 _desc_re = re.compile(r".+_desc(_v\d+)?$")
 _extra_tables = ['claim_tile_cost']
 _extra_views = ['compendium_resource_biomes']
