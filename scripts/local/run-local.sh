@@ -8,8 +8,8 @@
 #   bindings    fetch region v10 schema, generate TS + C# bindings (spacetime 2.10.0) + apply patches
 #   bsatn       run scripts/bsatn against the generated TS bindings
 #   cereal-cs   run scripts/cereal-cs against the generated C# bindings
-#   brico       copy bsatn data + TS bindings into ../brico
-#   cereal      copy cereal-cs data into a new ../cereal-data/data/<date>[-N] and run update-versions.ts
+#   brico       copy bsatn data + TS region bindings into ../brico (kit submodule)
+#   cereal      copy cereal-cs data (region + global schema) into a new ../cereal-data/data/<date>[-N] and run update-versions.ts
 #
 # Everything intermediate lives in workspace/local (nothing there is ever committed). The bindings
 # submodules under scripts/*/bindings are NOT touched: the extractors are built from a copy of their
@@ -123,6 +123,9 @@ step_cereal_cs() {
   # Program.cs swallows exceptions, so verify the output instead of trusting the exit code
   [ -f "$DATA_CS/region_schema.json" ] && [ -n "$(ls -A "$DATA_CS/static" 2>/dev/null)" ] \
     || { echo "cereal-cs produced no data (see output above)" >&2; exit 1; }
+  # global_schema.json is schema-only (no bindings needed); cereal-cs writes it when BITCRAFT_GLOBAL_MODULE is set
+  [ -f "$DATA_CS/global_schema.json" ] \
+    || echo "warning: no global_schema.json (is BITCRAFT_GLOBAL_MODULE set in .env.local?); cereal will lack the global schema" >&2
   echo "cereal-cs: $(ls "$DATA_CS/static" | wc -l) files"
 }
 
@@ -133,10 +136,18 @@ step_brico() {
   # this only modifies their working trees. Don't commit/push from them.
   local pub="$BRICO_DIR/frontend/public/bsatn/static"
   rm -rf "$pub"; mkdir -p "$pub"; cp -r "$DATA_BSATN"/. "$pub"/
-  local up="$BRICO_DIR/common/bitcraft-bindings/upstream/src"
-  rm -rf "$up"; mkdir -p "$up"; cp -r "$BIND_DIR/ts/src"/. "$up"/
+  local kb="$BRICO_DIR/kit/packages/bindings/region"
+  [ -d "$kb" ] || { echo "$kb missing (kit submodule not checked out?)" >&2; exit 1; }
+  rm -rf "$kb/src"; mkdir -p "$kb/src"; cp -r "$BIND_DIR/ts/src"/. "$kb/src"/
+  # schema.json (read by relgen) is the v9 region schema; cereal-cs already downloads it, sorted as in make-bindings.sh
+  if [ -f "$DATA_CS/region_schema.json" ]; then
+    cp "$DATA_CS/region_schema.json" "$kb/schema.json"
+    echo "region schema -> $kb/schema.json"
+  else
+    echo "warning: no $DATA_CS/region_schema.json (run cereal-cs); $kb/schema.json left as is" >&2
+  fi
   echo "bsatn data -> $pub"
-  echo "ts bindings -> $up"
+  echo "ts bindings -> $kb/src"
 }
 
 step_cereal() {
@@ -156,6 +167,11 @@ step_cereal() {
   mkdir -p "$CEREAL_DATA_DIR/data/$target"
   cp -r "$DATA_CS/static" "$CEREAL_DATA_DIR/data/$target/"
   cp "$DATA_CS/region_schema.json" "$CEREAL_DATA_DIR/data/$target/"
+  if [ -f "$DATA_CS/global_schema.json" ]; then
+    cp "$DATA_CS/global_schema.json" "$CEREAL_DATA_DIR/data/$target/"
+  else
+    echo "warning: no global_schema.json; data/$target has no global schema" >&2
+  fi
   echo "cereal data -> data/$target"
   ( cd "$CEREAL_DIR" && npx tsx scripts/update-versions.ts --root-dir "$(native "$CEREAL_DATA_DIR")" )
 }
